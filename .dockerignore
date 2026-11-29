@@ -1,0 +1,7 @@
+node_modules
+data
+tests
+start-server.bat
+.git
+.gitignore
+*.md

@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: anees-whatsapp-server
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "3000"
