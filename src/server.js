@@ -42,10 +42,10 @@ function createAneesServer({
 } = {}) {
   const db = new AneesDatabase(dbPath);
   const rateLimiter = new SlidingWindowRateLimiter({ enabled: enableRateLimit });
-  const smsProvider = new SmsProvider(env);
   const storage = new MediaStorageService({ uploadsDir, signingSecret: env.MEDIA_SIGNING_SECRET });
   const fcm = new FcmPushService(env);
   const metaBridge = new MetaCloudBridge(env);
+  const smsProvider = new SmsProvider(env, metaBridge);
 
   // userId -> Set<WebSocket> (multi-device concurrent sockets)
   const onlineSockets = new Map();
@@ -253,7 +253,7 @@ function createAneesServer({
         return sendJson(res, 200, {
           ok: true,
           app: "Anees WhatsApp Server",
-          version: "3.1.0",
+          version: "3.2.0",
           time: Date.now(),
           dbIntegrity: db.verifyIntegrity(),
           smsMode: smsProvider.provider || (smsProvider.isProductionStrict ? "strict" : "demo"),
@@ -675,6 +675,43 @@ function createAneesServer({
           return sendJson(res, 200, { chat });
         }
 
+        // Automatic By-Phone Chat Resolution (works transparently for BOTH Anees WhatsApp users AND Official Meta WhatsApp accounts!)
+        if (req.method === "POST" && pathname === "/api/chats/by-phone") {
+          const body = await readJsonBody(req);
+          const rawPhone = String(body.phone || "").trim();
+          const digits = rawPhone.replace(/[^\d]/g, "");
+          if (digits.length < 7) return sendJson(res, 400, { error: "يرجى إدخال رقم هاتف صحيح" });
+
+          const normPhone = rawPhone.startsWith("+") ? `+${digits}` : `+${digits}`;
+          let peer = db.findUserByIdentifier(normPhone);
+          let bridgeMode = "internal";
+
+          if (!peer) {
+            if (!metaBridge.isConfigured) {
+              return sendJson(res, 200, {
+                registered: false,
+                metaBridgeConfigured: false,
+                phone: normPhone,
+                message: "هذا الرقم غير مسجل بعد في Anees WhatsApp"
+              });
+            }
+            peer = db.createUser({
+              phone: normPhone,
+              username: `wa_${digits}`,
+              displayName: (body.displayName || normPhone).trim(),
+              about: "محادثة متصلة بواتساب الرسمي"
+            });
+            bridgeMode = "meta_whatsapp";
+          } else if (String(peer.username || "").startsWith("wa_")) {
+            bridgeMode = "meta_whatsapp";
+          }
+
+          if (peer.id === me.id) return sendJson(res, 400, { error: "لا يمكنك فتح محادثة مباشرة مع نفسك — استخدم الرسائل المحفوظة" });
+          const chat = db.getOrCreateDirectChat(me.id, peer.id);
+          if (chat.error) return sendJson(res, 403, chat);
+          return sendJson(res, 200, { registered: true, bridgeMode, chat, peer: db.getUserPublic(peer.id, me.id) });
+        }
+
         if (req.method === "POST" && pathname === "/api/chats/group") {
           const body = await readJsonBody(req);
           if (!body.name) return sendJson(res, 400, { error: "اسم المجموعة مطلوب" });
@@ -770,6 +807,22 @@ function createAneesServer({
             const result = db.createMessage({ ...body, idempotencyKey: idem, chatId, senderId: me.id });
             if (result.error) return sendJson(res, result.statusCode || 400, result);
             dispatchMessageFanOut(chatId, me.id, result);
+
+            // Automatic Transparent Outbound Relay to Official Meta WhatsApp when peer is an external WhatsApp account (wa_*)
+            if (!result.deduplicated && metaBridge.isConfigured && !body.encrypted) {
+              const members = db.getChatMembers(chatId);
+              const waPeer = members.find(m => m.user_id !== me.id && String(m.username || "").startsWith("wa_"));
+              if (waPeer && waPeer.phone && (body.body || "").trim()) {
+                try {
+                  await metaBridge.sendTextMessage(waPeer.phone, body.body);
+                  db.updateMessageStatus(result.message.id, "DELIVERED");
+                  result.message.status = "DELIVERED";
+                } catch {
+                  // Keep saved in DB even if external relay returned transient error
+                }
+              }
+            }
+
             return sendJson(res, result.deduplicated ? 200 : 201, {
               message: result.message,
               deduplicated: result.deduplicated
@@ -1340,7 +1393,7 @@ if (require.main === module) {
   const srv = createAneesServer({ enableUdpDiscovery: !isCloud });
   srv.start().then(({ port, ips }) => {
     console.log("==================================================");
-    console.log("  Anees WhatsApp Server v3.0.0 is RUNNING!");
+    console.log("  Anees WhatsApp Server v3.2.0 is RUNNING!");
     console.log(`  Mode:    ${isCloud ? "Cloud Production (HTTPS/WSS)" : "Local LAN"}`);
     console.log(`  Local:   http://localhost:${port}`);
     for (const ip of ips) {
