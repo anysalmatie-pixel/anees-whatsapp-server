@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Anees WhatsApp — تطبيق الويب المصاحب</title>
+  <link rel="manifest" href="/manifest.json" />
+  <meta name="theme-color" content="#075E54" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-theme="emerald">
+  <!-- Auth / Companion Pairing Screen -->
+  <div id="auth-screen" class="auth-wrap">
+    <div class="auth-card">
+      <div class="brand-header">
+        <div class="brand-logo">AW</div>
+        <h1>Anees WhatsApp</h1>
+        <p>تطبيق المراسلة الفورية المستقل — سريع، مشفّر، وآمن</p>
+      </div>
+      <div class="auth-tabs">
+        <button class="tab-btn active" data-auth-tab="login">تسجيل الدخول</button>
+        <button class="tab-btn" data-auth-tab="register">حساب جديد</button>
+        <button class="tab-btn" data-auth-tab="pair">ربط جهاز مصاحب</button>
+      </div>
+
+      <form id="login-form" class="auth-form">
+        <input id="login-id" placeholder="رقم الهاتف أو اسم المستخدم" required />
+        <input id="login-pass" type="password" placeholder="كلمة المرور" required />
+        <button type="submit" class="btn-primary">دخول</button>
+      </form>
+
+      <form id="register-form" class="auth-form hidden">
+        <input id="reg-name" placeholder="الاسم الظاهر (مثال: أنيس)" required />
+        <input id="reg-phone" placeholder="رقم الهاتف (مثال: +967771234567)" required />
+        <input id="reg-user" placeholder="اسم المستخدم (إنجليزي بدون مسافات)" required />
+        <input id="reg-pass" type="password" placeholder="كلمة المرور" required />
+        <button type="submit" class="btn-primary">إنشاء الحساب</button>
+      </form>
+
+      <div id="pair-panel" class="auth-form hidden">
+        <p class="hint">افتح <strong>Anees WhatsApp</strong> على هاتفك الأندرويد ← الإعدادات ← <strong>الأجهزة المرتبطة</strong> ← أدخل هذا الرمز:</p>
+        <div id="pair-code-box" class="pair-code">------</div>
+        <button id="btn-gen-pair" type="button" class="btn-secondary">توليد رمز ربط جديد</button>
+        <p id="pair-status" class="hint"></p>
+      </div>
+      <div id="auth-error" class="error-msg"></div>
+    </div>
+  </div>
+
+  <!-- Main Messenger App -->
+  <div id="main-app" class="app-shell hidden">
+    <aside class="sidebar">
+      <header class="sidebar-header">
+        <div class="me-info">
+          <div id="me-avatar" class="avatar">أ</div>
+          <div>
+            <div id="me-name" class="me-name">المستخدم</div>
+            <div class="me-status"><span class="dot-online"></span> متصل</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-new-chat" title="محادثة جديدة">💬</button>
+          <button id="btn-new-group" title="مجموعة جديدة">👥</button>
+          <button id="btn-statuses" title="الحالات 24 ساعة">⭕</button>
+          <button id="btn-settings" title="الإعدادات والأجهزة">⚙️</button>
+        </div>
+      </header>
+
+      <div class="search-bar">
+        <input id="search-input" placeholder="ابحث في المحادثات أو الرسائل..." />
+      </div>
+
+      <div class="folder-chips" id="folder-chips">
+        <button class="chip active" data-folder="all">الكل</button>
+        <button class="chip" data-folder="unread">غير مقروء</button>
+        <button class="chip" data-folder="groups">المجموعات</button>
+        <button class="chip" data-folder="favorites">المفضلة</button>
+        <button class="chip" data-folder="work">العمل</button>
+        <button class="chip" data-folder="family">العائلة</button>
+        <button class="chip" data-folder="locked">🔒 المقفلة</button>
+      </div>
+
+      <div id="chat-list" class="chat-list"></div>
+    </aside>
+
+    <main class="chat-pane">
+      <div id="empty-state" class="empty-state">
+        <div class="brand-logo large">AW</div>
+        <h2>Anees WhatsApp</h2>
+        <p>اختر محادثة من القائمة أو ابدأ محادثة جديدة مشفّرة بالكامل.</p>
+      </div>
+
+      <div id="active-chat" class="active-chat hidden">
+        <header class="chat-header">
+          <div class="peer-meta">
+            <div id="chat-avatar" class="avatar">م</div>
+            <div>
+              <div id="chat-title" class="chat-title">المحادثة</div>
+              <div id="chat-sub" class="chat-sub">متصل</div>
+            </div>
+          </div>
+          <div class="header-actions">
+            <button id="btn-call-audio" title="مكالمة صوتية">📞</button>
+            <button id="btn-call-video" title="مكالمة مرئية">📹</button>
+            <button id="btn-poll" title="إنشاء استطلاع">📊</button>
+            <button id="btn-schedule" title="جدولة رسالة">⏰</button>
+            <button id="btn-chat-opts" title="خيارات المحادثة">⋮</button>
+          </div>
+        </header>
+
+        <div id="pinned-banner" class="pinned-banner hidden"></div>
+        <div id="messages-area" class="messages-area"></div>
+
+        <div id="reply-preview" class="reply-preview hidden">
+          <span id="reply-text"></span>
+          <button id="cancel-reply">✕</button>
+        </div>
+
+        <footer class="composer">
+          <button id="btn-attach" title="إرفاق صورة أو ملف">📎</button>
+          <input id="file-input" type="file" class="hidden" />
+          <button id="btn-view-once" title="عرض لمرة واحدة" class="toggle-btn">1️⃣</button>
+          <input id="msg-input" placeholder="اكتب رسالة..." autocomplete="off" />
+          <button id="btn-record" title="تسجيل رسالة صوتية">🎙️</button>
+          <button id="btn-send" class="btn-send" title="إرسال">➤</button>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal Container -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">عنوان</h3>
+        <button id="modal-close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Incoming/Active Call Overlay -->
+  <div id="call-overlay" class="call-overlay hidden">
+    <div class="call-box">
+      <div id="call-peer" class="call-peer">مكالمة</div>
+      <div id="call-state" class="call-state">جارٍ الاتصال...</div>
+      <div class="video-grid">
+        <video id="remote-video" autoplay playsinline></video>
+        <video id="local-video" autoplay muted playsinline></video>
+      </div>
+      <div class="call-controls">
+        <button id="btn-accept-call" class="btn-accept hidden">رد</button>
+        <button id="btn-end-call" class="btn-hangup">إنهاء</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
