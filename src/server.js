@@ -253,10 +253,10 @@ function createAneesServer({
         return sendJson(res, 200, {
           ok: true,
           app: "Anees WhatsApp Server",
-          version: "3.2.0",
+          version: "3.3.0",
           time: Date.now(),
           dbIntegrity: db.verifyIntegrity(),
-          smsMode: smsProvider.provider || (smsProvider.isProductionStrict ? "strict" : "demo"),
+          otpChannels: smsProvider.availableChannels,
           fcmConfigured: fcm.isConfigured,
           metaBridgeConfigured: metaBridge.isConfigured,
           turnConfigured: Boolean(env.TURN_URL),
@@ -311,7 +311,7 @@ function createAneesServer({
         return sendJson(res, 200, { ok: true, received: incoming.length });
       }
 
-      // --- Phone OTP Auth (Rate-Limited + Pluggable SMS Provider) ---
+      // --- Multi-Channel OTP Auth (SMS, Voice Call, Email, WhatsApp) ---
       if (req.method === "POST" && pathname === "/api/auth/request-otp") {
         if (!enforceRateLimit(req, res, "otp_ip", clientIp, 15, 10 * 60 * 1000)) return;
         const body = await readJsonBody(req);
@@ -321,15 +321,22 @@ function createAneesServer({
         const phoneKey = String(body.phone).replace(/[^0-9]/g, "");
         if (!enforceRateLimit(req, res, "otp_phone", phoneKey, 5, 10 * 60 * 1000)) return;
 
+        const channel = String(body.channel || "sms").trim().toLowerCase();
+        const existingUser = db.findUserByIdentifier(body.phone);
+        const targetEmail = String(body.email || existingUser?.email || "").trim();
+
         const otp = db.createOtp(body.phone);
-        const delivery = await smsProvider.sendOtp(otp.phone, otp.code);
-        db.recordAuditEvent({ action: "auth.otp_requested", details: { via: delivery.deliveredVia }, ip: clientIp });
+        const delivery = await smsProvider.sendOtp(otp.phone, otp.code, { channel, email: targetEmail });
+        db.recordAuditEvent({ action: "auth.otp_requested", details: { channel: delivery.channel, via: delivery.deliveredVia }, ip: clientIp });
 
         const resp = {
           ok: true,
           phone: otp.phone,
+          channel: delivery.channel || channel,
+          deliveredVia: delivery.deliveredVia,
+          targetEmail: channel === "email" ? targetEmail : "",
           expiresInSec: 300,
-          deliveredVia: delivery.deliveredVia
+          availableChannels: smsProvider.availableChannels
         };
         if (delivery.exposeDemoCode) {
           resp.demoOtp = otp.code;
@@ -393,6 +400,7 @@ function createAneesServer({
           password: body.password || crypto.randomBytes(16).toString("hex"),
           publicKey: body.publicKey || ""
         });
+        if (body.email) db.updateUserProfile(user.id, { email: body.email });
         const session = db.createSession(user.id, body.deviceName || "Android Phone", body.deviceType || "android", {
           deviceId: body.deviceId || null,
           identityKeyPub: body.publicKey || ""
@@ -1393,7 +1401,7 @@ if (require.main === module) {
   const srv = createAneesServer({ enableUdpDiscovery: !isCloud });
   srv.start().then(({ port, ips }) => {
     console.log("==================================================");
-    console.log("  Anees WhatsApp Server v3.2.0 is RUNNING!");
+    console.log("  Anees WhatsApp Server v3.3.0 is RUNNING!");
     console.log(`  Mode:    ${isCloud ? "Cloud Production (HTTPS/WSS)" : "Local LAN"}`);
     console.log(`  Local:   http://localhost:${port}`);
     for (const ip of ips) {

@@ -409,6 +409,7 @@ class AneesDatabase {
     // Non-destructive column upgrades for any existing v1/v2 SQLite database
     this.safeAddColumn("users", "avatar_url TEXT DEFAULT ''");
     this.safeAddColumn("users", "phone_hmac TEXT DEFAULT ''");
+    this.safeAddColumn("users", "email TEXT DEFAULT ''");
     this.safeAddColumn("sessions", "refresh_token TEXT DEFAULT ''");
     this.safeAddColumn("sessions", "device_id TEXT DEFAULT ''");
     this.safeAddColumn("sessions", "expires_at INTEGER DEFAULT 0");
@@ -612,12 +613,13 @@ class AneesDatabase {
 
   getUserPublic(id, viewerId = null) {
     const u = this.db.prepare(`
-      SELECT id, phone, username, display_name, about, avatar_color, avatar_url, public_key,
+      SELECT id, phone, email, username, display_name, about, avatar_color, avatar_url, public_key,
              privacy_last_seen, privacy_read_receipts, last_seen, created_at
       FROM users WHERE id = ?
     `).get(id);
     if (!u) return null;
     if (viewerId && viewerId !== id) {
+      u.email = ""; // Never expose private verification email to other users
       const priv = this.getPrivacySettings(id);
       if (!this.canViewerSeeScope(id, viewerId, priv.last_seen_scope)) u.last_seen = 0;
       if (!this.canViewerSeeScope(id, viewerId, priv.about_scope)) u.about = "";
@@ -644,14 +646,15 @@ class AneesDatabase {
     if (!u) return null;
     const displayName = fields.displayName ?? u.display_name;
     const about = fields.about ?? u.about;
+    const email = fields.email !== undefined ? String(fields.email || "").trim().toLowerCase() : (u.email || "");
     const avatarUrl = fields.avatarUrl ?? u.avatar_url;
     const publicKey = fields.publicKey ?? u.public_key;
     const privacyLastSeen = fields.privacyLastSeen !== undefined ? (fields.privacyLastSeen ? 1 : 0) : u.privacy_last_seen;
     const privacyReadReceipts = fields.privacyReadReceipts !== undefined ? (fields.privacyReadReceipts ? 1 : 0) : u.privacy_read_receipts;
     this.db.prepare(`
-      UPDATE users SET display_name = ?, about = ?, avatar_url = ?, public_key = ?, privacy_last_seen = ?, privacy_read_receipts = ?
+      UPDATE users SET display_name = ?, about = ?, email = ?, avatar_url = ?, public_key = ?, privacy_last_seen = ?, privacy_read_receipts = ?
       WHERE id = ?
-    `).run(displayName, about, avatarUrl, publicKey, privacyLastSeen, privacyReadReceipts, userId);
+    `).run(displayName, about, email, avatarUrl, publicKey, privacyLastSeen, privacyReadReceipts, userId);
 
     if (fields.privacyLastSeen !== undefined || fields.privacyReadReceipts !== undefined) {
       this.updatePrivacySettings(userId, {
