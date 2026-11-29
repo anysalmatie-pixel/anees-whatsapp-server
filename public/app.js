@@ -100,7 +100,7 @@ async function requestPairCode() {
         clearInterval(state.pairPoll);
         $("pair-status").textContent = "انتهت صلاحية الرمز — اضغط لتوليد رمز جديد.";
       }
-    } catch {}
+    } catch { }
   }, 2000);
 }
 $("btn-gen-pair").onclick = requestPairCode;
@@ -129,11 +129,15 @@ function connectWS() {
   ws.onmessage = ev => {
     const data = JSON.parse(ev.data);
     if (data.event === "message:new") {
+      // Send explicit recipient delivery ACK to server -> triggers DELIVERED (✓✓) on sender
+      if (data.message.sender_id !== state.user.id && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "message:ack", messageIds: [data.message.id] }));
+      }
       if (data.message.chat_id === state.activeChatId) {
         if (!state.messages.some(m => m.id === data.message.id)) {
           state.messages.push(data.message);
           renderMessages();
-          api("POST", `/api/chats/${state.activeChatId}/read`, {}).catch(() => {});
+          api("POST", `/api/chats/${state.activeChatId}/read`, {}).catch(() => { });
         }
       }
       loadChats();
@@ -142,7 +146,8 @@ function connectWS() {
       if (idx >= 0) { state.messages[idx] = data.message; renderMessages(); }
       loadChats();
     } else if (data.event === "message:status") {
-      state.messages.forEach(m => { if (data.messageIds.includes(m.id)) m.status = data.status; });
+      const stLower = String(data.status || "delivered").toLowerCase();
+      state.messages.forEach(m => { if (data.messageIds.includes(m.id)) m.status = stLower; });
       renderMessages();
     } else if (data.event === "typing" && data.chatId === state.activeChatId) {
       $("chat-sub").textContent = data.isTyping ? `${data.userName} يكتب الآن...` : "متصل";
@@ -233,7 +238,7 @@ async function openChat(chatId) {
   state.messages = res.messages;
   renderMessages();
   renderChatList();
-  api("POST", `/api/chats/${chatId}/read`, {}).catch(() => {});
+  api("POST", `/api/chats/${chatId}/read`, {}).catch(() => { });
 }
 
 function escapeHtml(s) {
@@ -454,17 +459,17 @@ $("btn-chat-opts").onclick = () => {
   openModal("خيارات المحادثة الذكية", `
     <label>تصنيف المجلد:</label>
     <select id="opt-folder">
-      <option value="all" ${chat.folder==="all"?"selected":""}>الكل</option>
-      <option value="favorites" ${chat.folder==="favorites"?"selected":""}>المفضلة</option>
-      <option value="work" ${chat.folder==="work"?"selected":""}>العمل</option>
-      <option value="family" ${chat.folder==="family"?"selected":""}>العائلة</option>
+      <option value="all" ${chat.folder === "all" ? "selected" : ""}>الكل</option>
+      <option value="favorites" ${chat.folder === "favorites" ? "selected" : ""}>المفضلة</option>
+      <option value="work" ${chat.folder === "work" ? "selected" : ""}>العمل</option>
+      <option value="family" ${chat.folder === "family" ? "selected" : ""}>العائلة</option>
     </select>
-    <label><input type="checkbox" id="opt-lock" ${chat.locked?"checked":""} /> قفل المحادثة داخل الخزنة 🔒</label>
+    <label><input type="checkbox" id="opt-lock" ${chat.locked ? "checked" : ""} /> قفل المحادثة داخل الخزنة 🔒</label>
     <label>الرسائل ذاتية الاختفاء:</label>
     <select id="opt-disappear">
-      <option value="0" ${!chat.disappearing_sec?"selected":""}>معطّلة</option>
-      <option value="60" ${chat.disappearing_sec===60?"selected":""}>بعد دقيقة واحدة</option>
-      <option value="86400" ${chat.disappearing_sec===86400?"selected":""}>بعد 24 ساعة</option>
+      <option value="0" ${!chat.disappearing_sec ? "selected" : ""}>معطّلة</option>
+      <option value="60" ${chat.disappearing_sec === 60 ? "selected" : ""}>بعد دقيقة واحدة</option>
+      <option value="86400" ${chat.disappearing_sec === 86400 ? "selected" : ""}>بعد 24 ساعة</option>
     </select>
     <button class="btn-primary" id="btn-save-opts">حفظ</button>
   `);

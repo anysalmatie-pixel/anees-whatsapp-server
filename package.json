@@ -1,11 +1,11 @@
 {
   "name": "anees-whatsapp-server",
-  "version": "2.1.0",
-  "description": "Anees WhatsApp Real-Time Messaging Backend & Web Companion",
+  "version": "3.1.0",
+  "description": "Anees WhatsApp 3.0 Real-Time Messaging Engine & Web Companion",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test tests/server.test.js"
+    "test": "node --test tests/server.test.js tests/messaging_engine_v3.test.js"
   },
   "dependencies": {
     "ws": "^8.18.0"
