@@ -81,6 +81,9 @@ class AneesDatabase {
         avatar_url TEXT DEFAULT '',
         password_hash TEXT NOT NULL,
         public_key TEXT DEFAULT '',
+        two_step_pin_hash TEXT DEFAULT '',
+        two_step_email TEXT DEFAULT '',
+        two_step_enabled INTEGER NOT NULL DEFAULT 0,
         privacy_last_seen INTEGER DEFAULT 1,
         privacy_read_receipts INTEGER DEFAULT 1,
         last_seen INTEGER DEFAULT 0,
@@ -91,6 +94,7 @@ class AneesDatabase {
         phone TEXT PRIMARY KEY,
         code TEXT NOT NULL,
         verified_token TEXT DEFAULT '',
+        pending_email TEXT DEFAULT '',
         attempts INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
@@ -410,6 +414,10 @@ class AneesDatabase {
     this.safeAddColumn("users", "avatar_url TEXT DEFAULT ''");
     this.safeAddColumn("users", "phone_hmac TEXT DEFAULT ''");
     this.safeAddColumn("users", "email TEXT DEFAULT ''");
+    this.safeAddColumn("users", "two_step_pin_hash TEXT DEFAULT ''");
+    this.safeAddColumn("users", "two_step_email TEXT DEFAULT ''");
+    this.safeAddColumn("users", "two_step_enabled INTEGER NOT NULL DEFAULT 0");
+    this.safeAddColumn("otp_codes", "pending_email TEXT DEFAULT ''");
     this.safeAddColumn("sessions", "refresh_token TEXT DEFAULT ''");
     this.safeAddColumn("sessions", "device_id TEXT DEFAULT ''");
     this.safeAddColumn("sessions", "expires_at INTEGER DEFAULT 0");
@@ -468,16 +476,17 @@ class AneesDatabase {
   }
 
   // --- Phone OTP Verification ---
-  createOtp(phone) {
+  createOtp(phone, pendingEmail = "") {
     const cleanPhone = normalizePhone(phone) || phone.trim();
     const code = String(crypto.randomInt(100000, 1000000));
     const now = Date.now();
     const expiresAt = now + 5 * 60 * 1000;
+    const cleanPendingEmail = String(pendingEmail || "").trim().toLowerCase();
     this.db.prepare(`
-      INSERT OR REPLACE INTO otp_codes (phone, code, verified_token, attempts, created_at, expires_at)
-      VALUES (?, ?, '', 0, ?, ?)
-    `).run(cleanPhone, code, now, expiresAt);
-    return { phone: cleanPhone, code, expiresAt };
+      INSERT OR REPLACE INTO otp_codes (phone, code, verified_token, pending_email, attempts, created_at, expires_at)
+      VALUES (?, ?, '', ?, 0, ?, ?)
+    `).run(cleanPhone, code, cleanPendingEmail, now, expiresAt);
+    return { phone: cleanPhone, code, expiresAt, pendingEmail: cleanPendingEmail };
   }
 
   verifyOtp(phone, code) {
@@ -492,7 +501,13 @@ class AneesDatabase {
     }
     const verifiedToken = "otp_" + crypto.randomBytes(20).toString("hex");
     this.db.prepare("UPDATE otp_codes SET verified_token = ? WHERE phone = ?").run(verifiedToken, cleanPhone);
-    return { ok: true, phone: cleanPhone, verifiedToken };
+    return { ok: true, phone: cleanPhone, verifiedToken, pendingEmail: row.pending_email || "" };
+  }
+
+  getPendingOtpEmail(phone, verifiedToken) {
+    const cleanPhone = normalizePhone(phone) || phone.trim();
+    const row = this.db.prepare("SELECT pending_email FROM otp_codes WHERE phone = ? AND verified_token = ?").get(cleanPhone, verifiedToken);
+    return row?.pending_email || "";
   }
 
   consumeVerifiedOtp(phone, verifiedToken) {
@@ -501,6 +516,20 @@ class AneesDatabase {
     if (!row || !verifiedToken) return false;
     this.db.prepare("DELETE FROM otp_codes WHERE phone = ?").run(cleanPhone);
     return true;
+  }
+
+  checkVerifiedOtpPending(phone, verifiedToken) {
+    const cleanPhone = normalizePhone(phone) || phone.trim();
+    const row = this.db.prepare("SELECT * FROM otp_codes WHERE phone = ? AND verified_token = ?").get(cleanPhone, verifiedToken);
+    if (!row || !verifiedToken) return { error: "انتهت جلسة التحقق، أعد التحقق من رقم الهاتف" };
+    if (row.expires_at < Date.now()) return { error: "انتهت صلاحية جلسة التحقق، أعد المحاولة" };
+    if (row.attempts >= 10) return { error: "تم تجاوز عدد محاولات التحقق بخطوتين، اطلب رمز OTP جديداً" };
+    return { ok: true, phone: cleanPhone };
+  }
+
+  recordTwoStepAttemptFailure(phone) {
+    const cleanPhone = normalizePhone(phone) || phone.trim();
+    this.db.prepare("UPDATE otp_codes SET attempts = attempts + 1 WHERE phone = ?").run(cleanPhone);
   }
 
   // --- Password Hashing (scrypt) ---
@@ -614,12 +643,15 @@ class AneesDatabase {
   getUserPublic(id, viewerId = null) {
     const u = this.db.prepare(`
       SELECT id, phone, email, username, display_name, about, avatar_color, avatar_url, public_key,
+             two_step_enabled, two_step_email,
              privacy_last_seen, privacy_read_receipts, last_seen, created_at
       FROM users WHERE id = ?
     `).get(id);
     if (!u) return null;
+    u.two_step_enabled = Boolean(u.two_step_enabled);
     if (viewerId && viewerId !== id) {
       u.email = ""; // Never expose private verification email to other users
+      u.two_step_email = "";
       const priv = this.getPrivacySettings(id);
       if (!this.canViewerSeeScope(id, viewerId, priv.last_seen_scope)) u.last_seen = 0;
       if (!this.canViewerSeeScope(id, viewerId, priv.about_scope)) u.about = "";
@@ -675,6 +707,48 @@ class AneesDatabase {
     this.db.prepare("UPDATE users SET phone = ?, phone_hmac = ? WHERE id = ?").run(norm, hmac, userId);
     this.recordAuditEvent({ userId, action: "account.change_phone", details: { newPhoneSuffix: norm.slice(-4) } });
     return { ok: true, user: this.getUserPublic(userId) };
+  }
+
+  getTwoStepStatus(userId) {
+    const row = this.db.prepare("SELECT two_step_enabled, two_step_email, email FROM users WHERE id = ?").get(userId);
+    if (!row) return { enabled: false, email: "" };
+    return {
+      enabled: Boolean(row.two_step_enabled),
+      email: row.two_step_email || row.email || ""
+    };
+  }
+
+  setTwoStepPin(userId, pin, recoveryEmail = "") {
+    const cleanPin = String(pin || "").trim();
+    if (!/^\d{6}$/.test(cleanPin)) {
+      return { error: "يجب أن يتكون رمز التحقق بخطوتين من 6 أرقام" };
+    }
+    const cleanEmail = String(recoveryEmail || "").trim().toLowerCase();
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { error: "يرجى إدخال بريد إلكتروني صحيح للاسترداد" };
+    }
+    const pinHash = this.hashPassword(cleanPin);
+    const existing = this.db.prepare("SELECT two_step_email, email FROM users WHERE id = ?").get(userId);
+    const finalEmail = cleanEmail || existing?.two_step_email || existing?.email || "";
+    this.db.prepare(`
+      UPDATE users SET two_step_pin_hash = ?, two_step_email = ?, two_step_enabled = 1 WHERE id = ?
+    `).run(pinHash, finalEmail, userId);
+    this.recordAuditEvent({ userId, action: "account.two_step_enabled", details: { hasEmail: Boolean(finalEmail) } });
+    return { ok: true, enabled: true, email: finalEmail, user: this.getUserPublic(userId) };
+  }
+
+  disableTwoStepPin(userId) {
+    this.db.prepare(`
+      UPDATE users SET two_step_pin_hash = '', two_step_enabled = 0 WHERE id = ?
+    `).run(userId);
+    this.recordAuditEvent({ userId, action: "account.two_step_disabled", details: {} });
+    return { ok: true, enabled: false, user: this.getUserPublic(userId) };
+  }
+
+  verifyTwoStepPin(userId, pin) {
+    const row = this.db.prepare("SELECT two_step_enabled, two_step_pin_hash FROM users WHERE id = ?").get(userId);
+    if (!row || !row.two_step_enabled || !row.two_step_pin_hash) return true;
+    return this.verifyPassword(String(pin || "").trim(), row.two_step_pin_hash);
   }
 
   deleteUserAccount(userId) {

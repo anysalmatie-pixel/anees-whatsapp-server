@@ -312,6 +312,46 @@ function createAneesServer({
       }
 
       // --- Multi-Channel OTP Auth (SMS, Voice Call, Email, WhatsApp) ---
+      const maskEmail = (raw) => {
+        const em = String(raw || "").trim();
+        const at = em.indexOf("@");
+        if (at <= 1) return em ? `***${em.slice(at)}` : "";
+        const local = em.slice(0, at);
+        const domain = em.slice(at);
+        return local.length <= 2
+          ? `${local[0]}***${domain}`
+          : `${local.slice(0, 2)}***${local[local.length - 1]}${domain}`;
+      };
+
+      if (req.method === "POST" && pathname === "/api/auth/check-phone") {
+        if (!enforceRateLimit(req, res, "check_phone", clientIp, 30, 10 * 60 * 1000)) return;
+        const body = await readJsonBody(req);
+        if (!body.phone || String(body.phone).replace(/[^0-9]/g, "").length < 6) {
+          return sendJson(res, 400, { error: "يرجى إدخال رقم هاتف صحيح" });
+        }
+        const existingUser = db.findUserByIdentifier(body.phone);
+        const linkedEmail = String(existingUser?.email || existingUser?.two_step_email || "").trim();
+        const avail = smsProvider.availableChannels;
+        const preferredChannel = avail.sms
+          ? "sms"
+          : (linkedEmail && avail.email)
+            ? "email"
+            : avail.whatsapp
+              ? "whatsapp"
+              : avail.email
+                ? "email_required"
+                : "sms";
+        return sendJson(res, 200, {
+          ok: true,
+          exists: Boolean(existingUser),
+          hasLinkedEmail: Boolean(linkedEmail),
+          maskedEmail: maskEmail(linkedEmail),
+          availableChannels: avail,
+          preferredChannel,
+          strictRealOtp: smsProvider.isProductionStrict
+        });
+      }
+
       if (req.method === "POST" && pathname === "/api/auth/request-otp") {
         if (!enforceRateLimit(req, res, "otp_ip", clientIp, 15, 10 * 60 * 1000)) return;
         const body = await readJsonBody(req);
@@ -321,24 +361,51 @@ function createAneesServer({
         const phoneKey = String(body.phone).replace(/[^0-9]/g, "");
         if (!enforceRateLimit(req, res, "otp_phone", phoneKey, 5, 10 * 60 * 1000)) return;
 
-        const channel = String(body.channel || "sms").trim().toLowerCase();
+        const requestedChannel = String(body.channel || "sms").trim().toLowerCase();
         const existingUser = db.findUserByIdentifier(body.phone);
-        const targetEmail = String(body.email || existingUser?.email || "").trim();
+        const linkedEmail = String(existingUser?.email || existingUser?.two_step_email || "").trim();
+        const explicitEmail = String(body.email || "").trim();
+        const targetEmail = explicitEmail || linkedEmail;
+        const avail = smsProvider.availableChannels;
 
-        const otp = db.createOtp(body.phone);
-        const delivery = await smsProvider.sendOtp(otp.phone, otp.code, { channel, email: targetEmail });
+        // If SMS/Call is requested but unconfigured on server while real Email is configured:
+        let effectiveChannel = requestedChannel;
+        if (requestedChannel === "sms" && !avail.sms && avail.email) {
+          if (targetEmail) {
+            effectiveChannel = "email";
+          } else if (body.requireReal === true || smsProvider.isProductionStrict) {
+            return sendJson(res, 400, {
+              error: "لا يوجد بريد إلكتروني مرتبط بهذا الحساب بعد، أدخل بريدك الإلكتروني لاستلام رمز التحقق الحقيقي",
+              needsEmail: true,
+              availableChannels: avail
+            });
+          }
+        }
+
+        const otp = db.createOtp(body.phone, effectiveChannel === "email" ? targetEmail : "");
+        const delivery = await smsProvider.sendOtp(otp.phone, otp.code, { channel: effectiveChannel, email: targetEmail });
+        if (body.requireReal === true && delivery.exposeDemoCode) {
+          return sendJson(res, 400, {
+            error: "تعذّر إرسال رمز حقيقي عبر هذه القناة، استخدم قناة البريد الإلكتروني الحقيقية",
+            needsEmail: Boolean(avail.email && !targetEmail),
+            availableChannels: avail
+          });
+        }
         db.recordAuditEvent({ action: "auth.otp_requested", details: { channel: delivery.channel, via: delivery.deliveredVia }, ip: clientIp });
 
+        const masked = maskEmail(targetEmail);
         const resp = {
           ok: true,
           phone: otp.phone,
-          channel: delivery.channel || channel,
+          channel: delivery.channel || effectiveChannel,
           deliveredVia: delivery.deliveredVia,
-          targetEmail: channel === "email" ? targetEmail : "",
+          usedLinkedEmail: Boolean(!explicitEmail && linkedEmail && delivery.channel === "email"),
+          maskedEmail: delivery.channel === "email" ? masked : "",
+          targetEmail: delivery.channel === "email" ? (explicitEmail || masked) : "",
           expiresInSec: 300,
-          availableChannels: smsProvider.availableChannels
+          availableChannels: avail
         };
-        if (delivery.exposeDemoCode) {
+        if (delivery.exposeDemoCode && body.requireReal !== true) {
           resp.demoOtp = otp.code;
         }
         return sendJson(res, 200, resp);
@@ -355,8 +422,28 @@ function createAneesServer({
 
         const existing = db.findUserByIdentifier(check.phone);
         if (existing) {
+          if (existing.two_step_enabled === 1) {
+            if (!body.twoStepPin) {
+              return sendJson(res, 200, {
+                ok: true,
+                isNewUser: false,
+                requiresTwoStep: true,
+                phone: check.phone,
+                verifiedToken: check.verifiedToken,
+                hasRecoveryEmail: Boolean(existing.two_step_email || existing.email)
+              });
+            }
+            if (!db.verifyTwoStepPin(existing.id, body.twoStepPin)) {
+              db.recordTwoStepAttemptFailure(check.phone);
+              return sendJson(res, 401, { error: "رمز التحقق بخطوتين (PIN) غير صحيح" });
+            }
+          }
+          const pendingEmail = check.pendingEmail || db.getPendingOtpEmail(check.phone, check.verifiedToken);
           db.consumeVerifiedOtp(check.phone, check.verifiedToken);
-          if (body.publicKey) db.updateUserProfile(existing.id, { publicKey: body.publicKey });
+          const profileUpdates = {};
+          if (body.publicKey) profileUpdates.publicKey = body.publicKey;
+          if (!existing.email && pendingEmail) profileUpdates.email = pendingEmail;
+          if (Object.keys(profileUpdates).length > 0) db.updateUserProfile(existing.id, profileUpdates);
           const session = db.createSession(existing.id, body.deviceName || "Android Phone", body.deviceType || "android", {
             deviceId: body.deviceId || null,
             identityKeyPub: body.publicKey || ""
@@ -365,6 +452,7 @@ function createAneesServer({
           return sendJson(res, 200, {
             ok: true,
             isNewUser: false,
+            requiresTwoStep: false,
             token: session.token,
             refreshToken: session.refresh_token,
             deviceId: session.device_id,
@@ -375,8 +463,48 @@ function createAneesServer({
         return sendJson(res, 200, {
           ok: true,
           isNewUser: true,
+          requiresTwoStep: false,
           phone: check.phone,
           verifiedToken: check.verifiedToken
+        });
+      }
+
+      if (req.method === "POST" && pathname === "/api/auth/verify-two-step") {
+        if (!enforceRateLimit(req, res, "verify_two_step", clientIp, 20, 10 * 60 * 1000)) return;
+        const body = await readJsonBody(req);
+        if (!body.phone || !body.verifiedToken || !body.pin) {
+          return sendJson(res, 400, { error: "يرجى إدخال رمز التحقق بخطوتين المكوّن من 6 أرقام" });
+        }
+        const pending = db.checkVerifiedOtpPending(body.phone, body.verifiedToken);
+        if (pending.error) return sendJson(res, 401, pending);
+
+        const existing = db.findUserByIdentifier(pending.phone);
+        if (!existing) return sendJson(res, 404, { error: "الحساب غير موجود" });
+        if (!db.verifyTwoStepPin(existing.id, body.pin)) {
+          db.recordTwoStepAttemptFailure(pending.phone);
+          return sendJson(res, 401, { error: "رمز التحقق بخطوتين (PIN) غير صحيح" });
+        }
+
+        const pendingEmail = db.getPendingOtpEmail(pending.phone, body.verifiedToken);
+        db.consumeVerifiedOtp(pending.phone, body.verifiedToken);
+        const profileUpdates = {};
+        if (body.publicKey) profileUpdates.publicKey = body.publicKey;
+        if (!existing.email && pendingEmail) profileUpdates.email = pendingEmail;
+        if (Object.keys(profileUpdates).length > 0) db.updateUserProfile(existing.id, profileUpdates);
+        const session = db.createSession(existing.id, body.deviceName || "Android Phone", body.deviceType || "android", {
+          deviceId: body.deviceId || null,
+          identityKeyPub: body.publicKey || ""
+        });
+        db.recordAuditEvent({ userId: existing.id, action: "auth.two_step_login", details: { deviceId: session.device_id }, ip: clientIp });
+        return sendJson(res, 200, {
+          ok: true,
+          isNewUser: false,
+          requiresTwoStep: false,
+          token: session.token,
+          refreshToken: session.refresh_token,
+          deviceId: session.device_id,
+          expiresAt: session.expires_at,
+          user: db.getUserPublic(existing.id)
         });
       }
 
@@ -385,13 +513,14 @@ function createAneesServer({
         if (!body.phone || !body.verifiedToken || !body.displayName) {
           return sendJson(res, 400, { error: "بيانات إكمال الملف الشخصي غير مكتملة" });
         }
+        const pendingEmail = db.getPendingOtpEmail(body.phone, body.verifiedToken);
         if (!db.consumeVerifiedOtp(body.phone, body.verifiedToken)) {
           return sendJson(res, 401, { error: "انتهت جلسة التحقق، أعد التحقق من رقم الهاتف" });
         }
         const cleanDigits = String(body.phone).replace(/[^0-9]/g, "");
         let uname = (body.username || ("u" + cleanDigits)).toLowerCase().replace(/[^a-z0-9_]/g, "");
         if (db.findUserByIdentifier(uname)) uname = uname + "_" + crypto.randomBytes(2).toString("hex");
-        const user = db.createUser({
+        let user = db.createUser({
           phone: body.phone,
           username: uname,
           displayName: body.displayName,
@@ -400,7 +529,8 @@ function createAneesServer({
           password: body.password || crypto.randomBytes(16).toString("hex"),
           publicKey: body.publicKey || ""
         });
-        if (body.email) db.updateUserProfile(user.id, { email: body.email });
+        const resolvedEmail = String(body.email || pendingEmail || "").trim();
+        if (resolvedEmail) user = db.updateUserProfile(user.id, { email: resolvedEmail });
         const session = db.createSession(user.id, body.deviceName || "Android Phone", body.deviceType || "android", {
           deviceId: body.deviceId || null,
           identityKeyPub: body.publicKey || ""
@@ -545,7 +675,23 @@ function createAneesServer({
           return sendJson(res, 200, { user: updated });
         }
 
-        // Account Management: Change Phone & Delete Account
+        // Account Management: Two-Step Verification, Change Phone & Delete Account
+        if (req.method === "GET" && pathname === "/api/account/two-step") {
+          return sendJson(res, 200, db.getTwoStepStatus(me.id));
+        }
+
+        if (req.method === "POST" && pathname === "/api/account/two-step") {
+          const body = await readJsonBody(req);
+          const r = db.setTwoStepPin(me.id, body.pin, body.recoveryEmail || "");
+          if (r.error) return sendJson(res, 400, r);
+          return sendJson(res, 200, r);
+        }
+
+        if (req.method === "DELETE" && pathname === "/api/account/two-step") {
+          const r = db.disableTwoStepPin(me.id);
+          return sendJson(res, 200, r);
+        }
+
         if (req.method === "POST" && pathname === "/api/account/change-phone") {
           const body = await readJsonBody(req);
           if (!body.newPhone) return sendJson(res, 400, { error: "رقم الهاتف الجديد مطلوب" });
@@ -1116,7 +1262,10 @@ function createAneesServer({
       res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
       fs.createReadStream(safePath).pipe(res);
     } catch (err) {
-      sendJson(res, err.statusCode || 500, { error: err.message || "خطأ داخلي في الخادم" });
+      sendJson(res, err.statusCode || 500, {
+        error: err.message || "خطأ داخلي في الخادم",
+        ...(err.needsEmail ? { needsEmail: true } : {})
+      });
     }
   });
 

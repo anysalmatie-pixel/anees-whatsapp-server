@@ -7,3 +7,5 @@ services:
     envVars:
       - key: PORT
         value: "3000"
+      - key: ALLOW_DEMO_OTP
+        value: "false"

@@ -25,7 +25,7 @@ class SmsProvider {
     this.emailFromName = (env.EMAIL_FROM_NAME || "Anees WhatsApp").trim();
 
     this.metaBridge = metaBridge;
-    this.isProductionStrict = env.ALLOW_DEMO_OTP === "false";
+    this.isProductionStrict = env.ALLOW_DEMO_OTP === "false" || (env.RENDER === "true" && env.ALLOW_DEMO_OTP !== "true");
   }
 
   get availableChannels() {
@@ -52,9 +52,16 @@ class SmsProvider {
 
   async sendEmailOtp(email, code, phone) {
     const cleanEmail = String(email || "").trim();
+    if (!cleanEmail) {
+      const err = new Error("لا يوجد بريد إلكتروني مرتبط بهذا الحساب بعد، أدخل بريدك الإلكتروني لاستلام رمز التحقق الحقيقي");
+      err.statusCode = 400;
+      err.needsEmail = true;
+      throw err;
+    }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       const err = new Error("يرجى إدخال بريد إلكتروني صحيح");
       err.statusCode = 400;
+      err.needsEmail = true;
       throw err;
     }
     const subject = `رمز التحقق في Anees WhatsApp: ${code}`;
@@ -220,7 +227,18 @@ class SmsProvider {
       return { deliveredVia: "meta_whatsapp", channel: "whatsapp", exposeDemoCode: false };
     }
 
+    // Auto-fallback to real Email OTP if configured and account has/supplied an email
+    if (!this.provider && this.availableChannels.email && email) {
+      return this.sendEmailOtp(email, code, phone);
+    }
+
     if (this.isProductionStrict || this.provider === "twilio" || this.provider === "webhook") {
+      if (this.availableChannels.email && !email) {
+        const err = new Error("أدخل بريدك الإلكتروني لاستلام رمز التحقق الحقيقي (خدمة SMS غير مفعّلة بعد على الخادم)");
+        err.statusCode = 400;
+        err.needsEmail = true;
+        throw err;
+      }
       throw new Error("مزود SMS غير مهيأ في بيئة الإنتاج الصارمة");
     }
 
